@@ -1,0 +1,64 @@
+name: Cloud Print Bridge Native ARM Validation
+
+on:
+  push:
+    branches:
+      - 'validation/cpb-0.7.0-native-arm-*'
+
+permissions:
+  contents: read
+
+jobs:
+  native-arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+
+    steps:
+      - name: Retrieve validation source
+        run: |
+          git init .
+          git fetch --depth=1 \
+            "https://github.com/${GITHUB_REPOSITORY}.git" \
+            "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+
+      - name: Verify native ARM architecture
+        run: |
+          uname -m
+          test "$(uname -m)" = "aarch64"
+          docker version
+
+      - name: Build runtime image
+        run: |
+          docker build --pull --no-cache \
+            --platform linux/arm64 \
+            -t cpb-native-arm:validation .
+
+          test "$(docker image inspect \
+            --format '{{.Architecture}}' \
+            cpb-native-arm:validation)" = "arm64"
+
+      - name: Verify runtime dependencies
+        run: |
+          docker run --rm \
+            --network none \
+            --entrypoint /bin/sh \
+            cpb-native-arm:validation -ec '
+              python3 --version
+              python3 -m pip --no-cache-dir check
+              python3 -m pip list
+              dpkg-query -W ghostscript libreoffice-core-nogui
+            '
+
+      - name: Run all 95 automated regression tests
+        run: |
+          docker run --rm \
+            --network none \
+            --read-only \
+            --tmpfs /tmp \
+            -v "$PWD:/repo:ro" \
+            -w /repo \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            --entrypoint python3 \
+            cpb-native-arm:validation \
+            -m unittest discover -s tests -v
