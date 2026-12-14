@@ -240,10 +240,15 @@ class RetentionTests(unittest.TestCase):
 
     def test_rate_limit_stops_sweep_and_preserves_record(self):
         self.record()
+        before = self.rows()
         with patch.object(worker, "dav_request", side_effect=error(429)) as dav:
-            self.assertEqual(self.sweep(), (None, 0, 0))
+            # Signal the entire poll loop, not just this individual sweep.
+            with self.assertRaises(worker.QueueUnavailable) as failure:
+                self.sweep()
+            self.assertEqual(failure.exception.code, 429)
             self.assertEqual(dav.call_count, 1)
-        self.assertEqual(len(self.rows()), 1)
+            self.assertEqual(dav.call_args.args[1], "PROPFIND")
+        self.assertEqual(self.rows(), before)
 
     def test_disable_while_verifying_prevents_delete(self):
         self.record()

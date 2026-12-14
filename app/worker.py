@@ -8,6 +8,7 @@ import http.client
 import io
 import ipaddress
 import json
+import math
 import os
 import re
 import selectors
@@ -24,6 +25,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 
 from PIL import Image, ImageSequence
 
@@ -105,9 +108,97 @@ class PermanentJobError(Exception):
     """A definite job failure that is safe to move to Failed."""
 
 
-class QueueUnavailable(Exception):
-    """A failed queue check is distinct from an empty queue."""
+# Bound a corrupt or wildly skewed server hint, not just the local schedule.
+MAX_RETRY_AFTER = 24 * 60 * 60
 
+
+def retry_after_seconds(value):
+    """Retry-After is either decimal seconds or an HTTP date in UTC."""
+    if not isinstance(value, str):
+        return 0
+    value = value.strip()
+    if not value:
+        return 0
+    if re.fullmatch(r"[0-9]+", value):
+        digits = value.lstrip("0") or "0"
+        if len(digits) > len(str(MAX_RETRY_AFTER)):
+            return MAX_RETRY_AFTER
+        return min(int(digits), MAX_RETRY_AFTER)
+    if len(value) > 128:
+        return 0
+    try:
+        until = parsedate_to_datetime(value)
+        if until.tzinfo is None:  # obsolete asctime format is also UTC
+            until = until.replace(tzinfo=timezone.utc)
+        return min(MAX_RETRY_AFTER, max(0, math.ceil(until.timestamp() - time.time())))
+    except (TypeError, ValueError, OverflowError, OSError, IndexError):
+        return 0
+
+
+class QueueUnavailable(Exception):
+    """Abort one poll, never replay the interrupted request."""
+
+    def __init__(self, message, code=None, retry_after=0):
+        super().__init__(message)
+        self.code = code
+        self.retry_after = retry_after
+
+    @classmethod
+    def from_error(cls, operation, exc):
+        # Do not log request URLs, headers, response text or credentials.
+        if isinstance(exc, urllib.error.HTTPError):
+            code = exc.code
+            delay = retry_after_seconds((exc.headers or {}).get("Retry-After"))
+            exc.close()
+            detail = {
+                401: "Authentication failed. Check the Nextcloud username and dedicated "
+                     "app password in Configure, not the website login password.",
+                403: "Access denied. Check the account's WebDAV, file and folder permissions.",
+                429: "Nextcloud is rate limiting requests. Wait for automatic recovery.",
+            }.get(code, "Nextcloud could not complete the request.")
+            return cls(f"{operation}: HTTP {code}. {detail}", code, delay)
+        return cls(f"{operation}: {type(exc).__name__}.")
+
+
+class QueueBackoff:
+    """One running worker, one WebDAV cooldown, including queue maintenance."""
+
+    def __init__(self):
+        self.delay = 0
+        self.until = 0
+        self.failed_identity = None
+        self.allow_correction = False
+
+    def pause(self, error, identity, interval):
+        if error.code == 429:
+            initial, limit = 60, 1800
+        elif error.code in (401, 403):
+            initial, limit = 300, 1800
+        else:
+            initial, limit = 15, 300
+        self.delay = min(limit, max(initial, self.delay * 2))
+        wait = max(interval, self.delay, error.retry_after)
+        self.until = time.monotonic() + wait
+        self.failed_identity = identity
+        self.allow_correction = error.code in (401, 403) and not error.retry_after
+        hint = f" (Retry-After: {error.retry_after} s)" if error.retry_after else ""
+        log(f"{error} Nextcloud queue paused; rechecking in {wait} s{hint}.")
+
+    def remaining(self, identity):
+        # A corrected credential can unlock an auth pause, never a rate limit.
+        if self.allow_correction and identity != self.failed_identity:
+            return 0
+        return max(0, self.until - time.monotonic())
+
+
+def raise_for_queue_outage(operation, exc, *, maintenance=False):
+    """Promote service-wide failures, leaving file-specific statuses to callers."""
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code in (401, 408, 429) or exc.code >= 500 or (exc.code == 403 and not maintenance):
+            raise QueueUnavailable.from_error(operation, exc) from None
+        exc.close()
+    elif not maintenance and isinstance(exc, (OSError, http.client.HTTPException)):
+        raise QueueUnavailable.from_error(operation, exc) from None
 
 
 def log(message):
@@ -369,19 +460,14 @@ def ensure_queue_folders(config):
         try:
             with dav_request(config, "MKCOL", url):
                 pass
-        except urllib.error.HTTPError as exc:
-            # 405 is "already a collection", the steady state after first run.
-            if exc.code != 405:
-                log(
-                    f"Unable to create {label}: HTTP {exc.code}"
-                )
-                return False
         except Exception as exc:
-            log(f"Unable to create {label}: {exc}")
-            return False
+            # 405 is "already a collection", the steady state after first run.
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 405:
+                exc.close()
+                continue
+            raise QueueUnavailable.from_error(f"Unable to create {label}", exc) from None
 
     return True
-
 
 
 def absolute_dav_url(config, href):
@@ -482,7 +568,7 @@ def list_queue_files(config, folder):
     except QueueUnavailable:
         raise
     except Exception as exc:
-        raise QueueUnavailable(str(exc)) from exc
+        raise QueueUnavailable.from_error(f"Unable to check {folder}", exc) from None
 
 
 def find_supported_job(config):
@@ -493,12 +579,7 @@ def find_supported_job(config):
 
 
 def find_processing_jobs(config):
-    try:
-        return list_queue_files(config, PROCESSING_FOLDER)
-    except QueueUnavailable as exc:
-        log(f"Unable to check Processing: {exc}")
-        return None
-
+    return list_queue_files(config, PROCESSING_FOLDER)
 
 
 def split_queue_href(href):
@@ -556,7 +637,7 @@ def move_succeeded(status):
 
 
 def move_dav_file(config, source_href, destination_href, move_headers=None):
-    """Return the MOVE's HTTP status, or None if the request could not be sent."""
+    """Return a file-level status or abort the poll on a queue outage."""
     source_url = absolute_dav_url(config, source_href)
     destination_url = absolute_dav_url(config, destination_href)
 
@@ -575,12 +656,19 @@ def move_dav_file(config, source_href, destination_href, move_headers=None):
                                     etag=response.headers.get("OC-ETag"))
             return response.status
 
-    except urllib.error.HTTPError as exc:
-        log(f"MOVE failed with HTTP {exc.code}")
-        return exc.code
-
     except Exception as exc:
-        log(f"MOVE failed: {exc}")
+        # Only label known folders, never user-supplied paths.
+        target = split_queue_href(destination_href)[1]
+        operation = {
+            PROCESSING_FOLDER: "Claiming the Inbox job",
+            PRINTED_FOLDER: "Archiving an accepted print job",
+            FAILED_FOLDER: "Moving an interrupted or failed job",
+        }.get(target, "Nextcloud MOVE")
+        raise_for_queue_outage(operation, exc)
+        if isinstance(exc, urllib.error.HTTPError):
+            log(f"MOVE failed with HTTP {exc.code}")
+            return exc.code
+        log(f"MOVE failed: {type(exc).__name__}.")
         return None
 
 
@@ -1281,9 +1369,8 @@ def download_source(config, href, source_metadata=None):
         raise
 
     except Exception as exc:
-        log(
-            f"Unable to download claimed job: {exc}"
-        )
+        raise_for_queue_outage("Nextcloud download", exc)
+        log(f"Unable to download claimed job: {type(exc).__name__}.")
         return None
 
     if declared_length is not None and (declared_bytes is None or declared_bytes != len(data)):
@@ -3450,18 +3537,27 @@ def process_job(config, inbox_href):
         log("Cannot protect existing retention records; job left in Inbox. "
             "Restore retention storage access before printing resumes.")
         return
-    _process_job(config, inbox_href)
+    try:
+        _process_job(config, inbox_href)
+    except QueueUnavailable:
+        # A controlled stop has accounted for the claim below. An unexpected
+        # exception or failed metadata write must still leave the guard intact.
+        if guard == "created" and not _retention_write_failed:
+            finish_retention_archive()
+        raise
     if guard == "created" and not _retention_write_failed:
         finish_retention_archive()
 
 
 def _process_job(config, inbox_href):
     claim_headers = {}
-    processing_href = claim_job(
-        config,
-        inbox_href,
-        claim_headers,
-    )
+    try:
+        processing_href = claim_job(config, inbox_href, claim_headers)
+    except QueueUnavailable as exc:
+        # As with a lost response, a server error is not proof the MOVE failed.
+        if exc.code is None or exc.code == 408 or exc.code >= 500:
+            invalidate_claimed_record(config, None)
+        raise
 
     if processing_href is None:
         if claim_headers.get("uncertain"):
@@ -3904,6 +4000,7 @@ def current_retention_identity(config, name):
         identity = parse_retention_properties(config, name, data)
         return ("found", identity) if identity else ("protected", None)
     except urllib.error.HTTPError as exc:
+        raise_for_queue_outage("Printed retention metadata check", exc, maintenance=True)
         if exc.code in (404, 410):
             return "missing", None
         if exc.code in (403, 423):
@@ -3932,6 +4029,7 @@ def delete_retained_file(config, name, etag):
                          timeout=RETENTION_DAV_TIMEOUT) as response:
             return "deleted" if response.status == 204 else "unavailable"
     except urllib.error.HTTPError as exc:
+        raise_for_queue_outage("Printed retention deletion", exc, maintenance=True)
         if exc.code in (404, 410):
             return "missing"
         if exc.code == 412:
@@ -3995,6 +4093,11 @@ def prune_printed_batch(config, cutoff, cursor=None):
                                (account, name, file_id, etag, completed_at))
         if len(records) == RETENTION_BATCH_SIZE:
             return (records[-1][4], records[-1][0]), removed, removed_bytes
+    except QueueUnavailable:
+        if removed:
+            log(f"Printed retention: removed {removed} file(s), {human_size(removed_bytes)} "
+                "from Printed before the interruption; Nextcloud trash policy applies.")
+        raise
     except (OSError, sqlite3.Error) as exc:
         _retention_write_failed = True
         log(f"Printed retention metadata unavailable ({type(exc).__name__}); cleanup paused.")
@@ -4026,7 +4129,13 @@ class PrintedRetention:
                 return
             self.next_sweep = now + RETENTION_SWEEP_SECONDS
             self.cutoff = int(time.time()) - days * RETENTION_SWEEP_SECONDS
-        self.cursor, count, size = prune_printed_batch(config, self.cutoff, self.cursor)
+        try:
+            self.cursor, count, size = prune_printed_batch(config, self.cutoff, self.cursor)
+        except QueueUnavailable:
+            # End this sweep. Never resume at DELETE: a later sweep must
+            # recheck configuration, file identity and If-Match from scratch.
+            self.cutoff = self.cursor = None
+            raise
         if count:
             log(f"Printed retention: removed {count} file(s), {human_size(size)} from Printed; Nextcloud trash policy applies.")
         if self.cursor is None:
@@ -4077,7 +4186,7 @@ def run():
     was_bridge_available = None
     was_ready = None
     prepared_identity = None
-    processing_cleanup_done = False
+    backoff = QueueBackoff()
     retention = PrintedRetention()
 
     while True:
@@ -4131,89 +4240,76 @@ def run():
 
             was_bridge_available = bridge_available
 
-        identity = queue_identity(config)
-
-        # Creating the queue tree is also the credential check: it is the
-        # first authenticated write, so readiness means Nextcloud answered.
-        if connected and prepared_identity != identity:
-            processing_cleanup_done = False
-
-            if ensure_queue_folders(config):
-                prepared_identity = identity
-            else:
-                prepared_identity = None
-
-        is_ready = connected and prepared_identity == identity
-        if not is_ready:
+        if not connected:
             if was_ready is not False:
                 log("Print queue is not active.")
             was_ready = False
+            prepared_identity = None
             set_ready(False)
             time.sleep(5)
             continue
 
-        if not processing_cleanup_done:
-            try:
-                processing_cleanup_done = (
-                    cleanup_orphaned_processing_jobs(
-                        config
-                    )
-                )
-            except Exception as exc:
-                log(
-                    "Unable to clean orphaned Processing "
-                    f"jobs: {exc}"
-                )
-                processing_cleanup_done = False
-
-            if not processing_cleanup_done:
-                set_ready(False)
-                was_ready = False
-                prepared_identity = None
-                time.sleep(poll_seconds(config))
-                continue
-
-        try:
-            job_href = find_supported_job(config)
-        except QueueUnavailable as exc:
-            log(f"Unable to check Inbox: {exc}")
-            set_ready(False)
-            was_ready = False
-            # Recheck the folders if the account, server or queue disappeared.
-            prepared_identity = None
-            time.sleep(poll_seconds(config))
+        identity = queue_identity(config)
+        remaining = backoff.remaining(identity)
+        if remaining:
+            # Re-read local configuration without making a network request.
+            time.sleep(min(5, remaining))
             continue
 
-        if was_ready is not True:
-            log("Print queue is active.")
-        was_ready = True
-        set_ready(True)
-
         try:
+            if prepared_identity != identity:
+                try:
+                    if not ensure_queue_folders(config):
+                        raise QueueUnavailable("Unable to prepare the Nextcloud queue.")
+                    if not cleanup_orphaned_processing_jobs(config):
+                        raise QueueUnavailable("Unable to recover interrupted Processing jobs.")
+                except QueueUnavailable:
+                    raise
+                except Exception as exc:
+                    raise QueueUnavailable.from_error("Nextcloud queue preparation", exc) from None
+                prepared_identity = identity
+
+            job_href = find_supported_job(config)
+            if was_ready is not True:
+                log("Print queue is active.")
+            was_ready = True
+            set_ready(True)
+
             if job_href:
-                log(
-                    "Found print job: "
-                    f"{job_display_name(job_href)}"
-                )
-                process_job(
-                    config,
-                    job_href,
-                )
+                log(f"Found print job: {job_display_name(job_href)}")
+                try:
+                    process_job(config, job_href)
+                except QueueUnavailable:
+                    log("Queue interrupted. Check Processing, Failed and the printer "
+                        "before any manual retry. Claimed jobs are never resubmitted.")
+                    raise
+                except Exception as exc:
+                    log(f"Unexpected worker error: {type(exc).__name__}.")
 
-        except Exception as exc:
-            log(
-                f"Unexpected worker error: {exc}"
-            )
+            # Local maintenance faults must not interfere with printing. A
+            # Nextcloud throttle, however, applies to the whole DAV client.
+            try:
+                retention.poll(config)
+            except QueueUnavailable:
+                raise
+            except Exception as exc:
+                log(f"Printed retention check failed: {type(exc).__name__}.")
 
-        # Do not let retention maintenance interfere with print processing.
-        try:
-            retention.poll(config)
-        except Exception as exc:
-            log(f"Printed retention check failed: {type(exc).__name__}.")
+        except QueueUnavailable as exc:
+            set_ready(False)
+            was_ready = False
+            # Re-list Processing before the next claim. A lost MOVE response
+            # may mean it already succeeded; never replay it or the print.
+            prepared_identity = None
+            backoff.pause(exc, identity, poll_seconds(config))
+            continue
 
-        time.sleep(
-            poll_seconds(config)
-        )
+        # A successful MKCOL or listing alone must not reset repeated failures
+        # later in the same poll (e.g. rate limiting on the claim MOVE).
+        if backoff.delay:
+            log("Nextcloud queue recovered. Normal polling resumed.")
+            backoff = QueueBackoff()
+        time.sleep(poll_seconds(config))
 
 
 if __name__ == "__main__":

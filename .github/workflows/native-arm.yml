@@ -50,7 +50,7 @@ jobs:
               dpkg-query -W ghostscript libreoffice-core-nogui
             '
 
-      - name: Run all 95 automated regression tests
+      - name: Run all 115 automated regression tests
         run: |
           docker run --rm \
             --network none \
